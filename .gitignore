@@ -1,0 +1,10 @@
+.env
+.venv/
+__pycache__/
+downloads/
+logs/
+screenshots/
+masters/
+.claude/
+app_state.json
+~tmp_*.xlsx

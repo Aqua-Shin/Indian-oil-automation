@@ -1,0 +1,188 @@
+import logging
+import os
+from collections import Counter
+from copy import copy
+from datetime import date
+from pathlib import Path
+
+import pandas as pd
+from openpyxl import load_workbook
+from openpyxl.formula.translate import Translator
+from openpyxl.utils import get_column_letter, range_boundaries
+
+from config import MASTERS_DIR
+
+log = logging.getLogger("master")
+
+MASTER_TEMPLATE = MASTERS_DIR / "1.1, Master Data.xlsx"
+BLOCK_TITLE = "LIFTING"
+MASTER_GROUP_COLUMNS = ("Bazaar", "Dealer", "Fleet", "OEM", "Xpert")
+TOTAL_COLUMN = "Total"
+# Site "Customer Group" value (upper-cased) -> master column header.
+GROUP_TO_COLUMN = {
+    "BAZAAR": "Bazaar",
+    "DEALER": "Dealer",
+    "FLEET": "Fleet",
+    "OEM": "OEM",
+    "SERVOXPERT": "Xpert",
+}
+# When a name appears on several master rows, route each group to the row with this Category (col C).
+GROUP_TO_CATEGORY = {
+    "BAZAAR": "Bazaar",
+    "OEM": "OE",
+    "FLEET": "Fleet",
+    "DEALER": "RO",
+    "SERVOXPERT": "Bazaar",
+}
+NAME_COL = 1
+CATEGORY_COL = 3
+HEADER_SEARCH_ROWS = 10
+
+
+def _norm(text) -> str:
+    return " ".join(str(text).upper().split())
+
+
+def output_path(data_through: date) -> Path:
+    return MASTERS_DIR / f"Master Data {data_through:%d-%m-%Y}.xlsx"
+
+
+def find_header(ws, file_name: str) -> tuple[int, dict[str, int]]:
+    """Locate the LIFTING block: returns its header row and the column of each group/Total header."""
+    wanted = {_norm(h): h for h in (*MASTER_GROUP_COLUMNS, TOTAL_COLUMN)}
+    for r in range(1, HEADER_SEARCH_ROWS + 1):
+        for c in range(1, ws.max_column + 1):
+            if _norm(ws.cell(r, c).value or "") != BLOCK_TITLE:
+                continue
+            header_row = r + 1
+            found: dict[str, int] = {}
+            # Other blocks (target, SHORTFALL) reuse the same headers, so take the first match from LIFTING on.
+            for col in range(c, ws.max_column + 1):
+                key = _norm(ws.cell(header_row, col).value or "")
+                if key in wanted and wanted[key] not in found:
+                    found[wanted[key]] = col
+            if len(found) == len(wanted):
+                return header_row, found
+    raise ValueError(
+        f"{file_name}: no '{BLOCK_TITLE}' block with headers {list(wanted.values())} "
+        f"in the first {HEADER_SEARCH_ROWS} rows"
+    )
+
+
+def _is_formula(value) -> bool:
+    return isinstance(value, str) and value.startswith("=")
+
+
+def _new_row(ws, style_row: int, formula_row: int | None, dst_row: int, max_col: int, skip_cols: set[int]) -> None:
+    """Copy formatting from style_row, and formulas from formula_row shifted to dst_row (outside skip_cols)."""
+    for c in range(1, max_col + 1):
+        src, dst = ws.cell(style_row, c), ws.cell(dst_row, c)
+        if src.has_style:
+            dst.font, dst.border, dst.fill = copy(src.font), copy(src.border), copy(src.fill)
+            dst.number_format, dst.alignment = src.number_format, copy(src.alignment)
+            dst.protection = copy(src.protection)
+        if formula_row is None or c in skip_cols:
+            continue
+        f = ws.cell(formula_row, c)
+        if _is_formula(f.value):
+            dst.value = Translator(f.value, origin=f.coordinate).translate_formula(dst.coordinate)
+
+
+def write_master(pivot: pd.DataFrame, data_through: date, template: Path) -> Path:
+    if not template.exists():
+        raise FileNotFoundError(f"master template not found: {template}")
+
+    log.info("filling master template: %s", template.name)
+    wb = load_workbook(template)
+    ws = wb.worksheets[0]
+    header_row, col_of = find_header(ws, template.name)
+    group_cols = [col_of[g] for g in MASTER_GROUP_COLUMNS]
+    total_col = col_of[TOTAL_COLUMN]
+    lifting_cols = {*group_cols, total_col}
+    max_col = max(ws.max_column, total_col)
+
+    rows_of: dict[str, list[tuple[int, str]]] = {}
+    name_rows: list[int] = []
+    for r in range(header_row + 1, ws.max_row + 1):
+        name = ws.cell(r, NAME_COL).value
+        if name is None or not str(name).strip():
+            continue
+        name_rows.append(r)
+        rows_of.setdefault(_norm(name), []).append((r, _norm(ws.cell(r, CATEGORY_COL).value or "")))
+    last_row = name_rows[-1] if name_rows else header_row
+    formula_row = next(
+        (r for r in reversed(name_rows)
+         if any(_is_formula(ws.cell(r, c).value) for c in range(1, max_col + 1) if c not in lifting_cols)),
+        None,
+    )
+
+    data = pivot.drop(columns="Grand Total", errors="ignore").drop(index="Grand Total", level=0, errors="ignore")
+    unknown = [g for g in data.columns if _norm(g) not in GROUP_TO_COLUMN]
+    if unknown:
+        log.warning("customer groups with no master column, NOT written: %s (quantity %s)",
+                    unknown, data[unknown].to_numpy().sum())
+
+    def reset_lifting(r: int) -> None:
+        for col in group_cols:
+            ws.cell(r, col).value = 0
+        ws.cell(r, total_col).value = (
+            f"=SUM({get_column_letter(min(group_cols))}{r}:{get_column_letter(max(group_cols))}{r})"
+        )
+
+    for r in name_rows:
+        reset_lifting(r)
+
+    # Different outlets can share a name; when a name has several Ids, each Id gets its own "NAME (Id)" row.
+    ids_per_name = Counter(_norm(name) for name, _ in data.index)
+    added, split, routed = [], [], []
+    for (name, customer_id), values in data.iterrows():
+        shared_name = ids_per_name[_norm(name)] > 1
+        id_label = f"{name} ({customer_id})"
+        targets = rows_of.get(_norm(id_label)) or (None if shared_name else rows_of.get(_norm(name)))
+        if shared_name:
+            split.append(id_label)
+        if not targets:
+            label = id_label if shared_name else name
+            last_row += 1
+            if name_rows:
+                _new_row(ws, name_rows[-1], formula_row, last_row, max_col, skip_cols={NAME_COL, *lifting_cols})
+            ws.cell(last_row, NAME_COL).value = label
+            reset_lifting(last_row)
+            targets = [(last_row, "")]
+            rows_of[_norm(label)] = targets
+            added.append(label)
+        elif len(targets) > 1:
+            routed.append(str(name))
+
+        for group, qty in values.items():
+            column = GROUP_TO_COLUMN.get(_norm(group))
+            if not column or not qty:
+                continue
+            category = _norm(GROUP_TO_CATEGORY.get(_norm(group), ""))
+            r = next((row for row, cat in targets if cat == category), targets[0][0])
+            cell = ws.cell(r, col_of[column])
+            cell.value = (cell.value or 0) + float(qty)
+
+    if added and ws.auto_filter.ref:
+        min_col, min_row, max_col_f, _ = range_boundaries(ws.auto_filter.ref)
+        ws.auto_filter.ref = (
+            f"{get_column_letter(min_col)}{min_row}:{get_column_letter(max_col_f)}{max(last_row, min_row)}"
+        )
+
+    out = output_path(data_through)
+    tmp = out.with_name(f"~tmp_{out.name}")
+    wb.save(tmp)
+    try:
+        os.replace(tmp, out)
+    except PermissionError:
+        tmp.unlink(missing_ok=True)
+        raise PermissionError(f"cannot write {out.name}: close it in Excel and run again")
+
+    log.info("master written: %s (%d customers from reports, %d new rows added)", out, len(data), len(added))
+    if split:
+        log.info("names shared by several customer Ids, kept as separate rows: %s", ", ".join(split))
+    if routed:
+        log.info("names on several master rows, split by Customer Category: %s", ", ".join(sorted(set(routed))))
+    if added:
+        log.info("new customers added at the bottom: %s", ", ".join(added))
+    return out
