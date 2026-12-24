@@ -1,5 +1,6 @@
 import logging
 import os
+import re
 from collections import Counter
 from copy import copy
 from datetime import date
@@ -36,6 +37,7 @@ GROUP_TO_CATEGORY = {
 }
 NAME_COL = 1
 CATEGORY_COL = 3
+TOTAL_ROW_LABELS = {"TOTAL", "GRAND TOTAL"}
 HEADER_SEARCH_ROWS = 10
 
 
@@ -74,18 +76,45 @@ def _is_formula(value) -> bool:
 
 
 def _new_row(ws, style_row: int, formula_row: int | None, dst_row: int, max_col: int, skip_cols: set[int]) -> None:
-    """Copy formatting from style_row, and formulas from formula_row shifted to dst_row (outside skip_cols)."""
+    """Format dst_row like style_row (never bold, name left-aligned) and copy formula_row's formulas into it."""
     for c in range(1, max_col + 1):
         src, dst = ws.cell(style_row, c), ws.cell(dst_row, c)
-        if src.has_style:
-            dst.font, dst.border, dst.fill = copy(src.font), copy(src.border), copy(src.fill)
-            dst.number_format, dst.alignment = src.number_format, copy(src.alignment)
-            dst.protection = copy(src.protection)
+        font = copy(src.font)
+        font.b = False
+        alignment = copy(src.alignment)
+        if c == NAME_COL:
+            alignment.horizontal = "left"
+        dst.font, dst.alignment = font, alignment
+        dst.border, dst.fill, dst.protection = copy(src.border), copy(src.fill), copy(src.protection)
+        dst.number_format = src.number_format
+        dst.value = None
         if formula_row is None or c in skip_cols:
             continue
         f = ws.cell(formula_row, c)
         if _is_formula(f.value):
             dst.value = Translator(f.value, origin=f.coordinate).translate_formula(dst.coordinate)
+
+
+def _shift_rows_down(ws, start_row: int, count: int, max_col: int) -> None:
+    """Move everything from start_row down by count rows (e.g. the TOTAL row), keeping merges and heights."""
+    last = ws.max_row
+    merges = [m for m in ws.merged_cells.ranges if m.min_row >= start_row]
+    for m in merges:
+        ws.unmerge_cells(str(m))
+    heights = {r: ws.row_dimensions[r].height for r in range(start_row, last + 1)}
+    ws.move_range(f"A{start_row}:{get_column_letter(max_col)}{last}", rows=count, translate=False)
+    for r in range(start_row, start_row + count):
+        ws.row_dimensions[r].height = None
+    for r, h in heights.items():
+        ws.row_dimensions[r + count].height = h
+    for m in merges:
+        ws.merge_cells(start_row=m.min_row + count, start_column=m.min_col,
+                       end_row=m.max_row + count, end_column=m.max_col)
+
+
+def _extend_range_end(formula: str, old_end: int, new_end: int) -> str:
+    """Point references to the old last data row (e.g. E419 in SUBTOTAL(9,E3:E419)) at the new last row."""
+    return re.sub(rf"(\$?[A-Z]{{1,3}}\$?){old_end}(?!\d)", rf"\g<1>{new_end}", formula)
 
 
 def write_master(pivot: pd.DataFrame, data_through: date, template: Path) -> Path:
@@ -103,10 +132,14 @@ def write_master(pivot: pd.DataFrame, data_through: date, template: Path) -> Pat
 
     rows_of: dict[str, list[tuple[int, str]]] = {}
     name_rows: list[int] = []
+    total_row = None
     for r in range(header_row + 1, ws.max_row + 1):
         name = ws.cell(r, NAME_COL).value
         if name is None or not str(name).strip():
             continue
+        if _norm(name) in TOTAL_ROW_LABELS:
+            total_row = r
+            break
         name_rows.append(r)
         rows_of.setdefault(_norm(name), []).append((r, _norm(ws.cell(r, CATEGORY_COL).value or "")))
     last_row = name_rows[-1] if name_rows else header_row
@@ -133,8 +166,16 @@ def write_master(pivot: pd.DataFrame, data_through: date, template: Path) -> Pat
         reset_lifting(r)
 
     # Different outlets can share a name; when a name has several Ids, each Id gets its own "NAME (Id)" row.
+    def add_qty(r: int, group, qty) -> None:
+        cell = ws.cell(r, col_of[GROUP_TO_COLUMN[_norm(group)]])
+        cell.value = (cell.value or 0) + float(qty)
+
+    def groups_with_qty(values: pd.Series):
+        return [(g, q) for g, q in values.items() if _norm(g) in GROUP_TO_COLUMN and q]
+
     ids_per_name = Counter(_norm(name) for name, _ in data.index)
-    added, split, routed = [], [], []
+    split, routed = [], []
+    new_rows: dict[str, list] = {}  # label -> [(group, qty)], written after making room above TOTAL
     for (name, customer_id), values in data.iterrows():
         shared_name = ids_per_name[_norm(name)] > 1
         id_label = f"{name} ({customer_id})"
@@ -142,32 +183,42 @@ def write_master(pivot: pd.DataFrame, data_through: date, template: Path) -> Pat
         if shared_name:
             split.append(id_label)
         if not targets:
-            label = id_label if shared_name else name
-            last_row += 1
-            if name_rows:
-                _new_row(ws, name_rows[-1], formula_row, last_row, max_col, skip_cols={NAME_COL, *lifting_cols})
-            ws.cell(last_row, NAME_COL).value = label
-            reset_lifting(last_row)
-            targets = [(last_row, "")]
-            rows_of[_norm(label)] = targets
-            added.append(label)
-        elif len(targets) > 1:
+            new_rows.setdefault(id_label if shared_name else name, []).extend(groups_with_qty(values))
+            continue
+        if len(targets) > 1:
             routed.append(str(name))
-
-        for group, qty in values.items():
-            column = GROUP_TO_COLUMN.get(_norm(group))
-            if not column or not qty:
-                continue
+        for group, qty in groups_with_qty(values):
             category = _norm(GROUP_TO_CATEGORY.get(_norm(group), ""))
-            r = next((row for row, cat in targets if cat == category), targets[0][0])
-            cell = ws.cell(r, col_of[column])
-            cell.value = (cell.value or 0) + float(qty)
+            add_qty(next((row for row, cat in targets if cat == category), targets[0][0]), group, qty)
 
-    if added and ws.auto_filter.ref:
-        min_col, min_row, max_col_f, _ = range_boundaries(ws.auto_filter.ref)
-        ws.auto_filter.ref = (
-            f"{get_column_letter(min_col)}{min_row}:{get_column_letter(max_col_f)}{max(last_row, min_row)}"
-        )
+    if new_rows:
+        count = len(new_rows)
+        first_new = total_row if total_row else last_row + 1
+        if total_row:
+            _shift_rows_down(ws, total_row, count, max_col)
+            # TOTAL row formulas like SUBTOTAL(9,E3:E419) must now reach the last new row.
+            for r in range(total_row + count, ws.max_row + 1):
+                for c in range(1, max_col + 1):
+                    cell = ws.cell(r, c)
+                    if _is_formula(cell.value):
+                        cell.value = _extend_range_end(cell.value, last_row, first_new + count - 1)
+        for i, (label, groups) in enumerate(new_rows.items()):
+            r = first_new + i
+            if name_rows:
+                _new_row(ws, name_rows[-1], formula_row, r, max_col, skip_cols={NAME_COL, *lifting_cols})
+                ws.row_dimensions[r].height = ws.row_dimensions[name_rows[-1]].height
+            ws.cell(r, NAME_COL).value = label
+            reset_lifting(r)
+            for group, qty in groups:
+                add_qty(r, group, qty)
+
+        if ws.auto_filter.ref:
+            min_col, min_row, max_col_f, max_row_f = range_boundaries(ws.auto_filter.ref)
+            if max_row_f >= last_row:
+                ws.auto_filter.ref = (
+                    f"{get_column_letter(min_col)}{min_row}:{get_column_letter(max_col_f)}{max_row_f + count}"
+                )
+    added = list(new_rows)
 
     out = output_path(data_through)
     tmp = out.with_name(f"~tmp_{out.name}")
