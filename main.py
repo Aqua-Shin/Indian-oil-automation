@@ -53,12 +53,12 @@ def run(today: date, headed: bool = False) -> tuple[Path, list[str]]:
     for name, path in files.items():
         log.info("%s -> %s", name, path)
 
-    pivot = build_pivot(list(files.values()))
+    pivot, customer_info = build_pivot(list(files.values()))
     pivot_path = download_dir / "pivot.xlsx"
     pivot.to_excel(pivot_path)
     log.info("pivot saved for checking: %s", pivot_path)
 
-    out = write_master(pivot, to_date, template_for(from_date))
+    out = write_master(pivot, to_date, template_for(from_date), customer_info)
     if empty_reports:
         log.info("reports with no results: %s", ", ".join(empty_reports))
     log.info("done")

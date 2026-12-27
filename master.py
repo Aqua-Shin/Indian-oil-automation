@@ -35,7 +35,22 @@ GROUP_TO_CATEGORY = {
     "DEALER": "RO",
     "SERVOXPERT": "Bazaar",
 }
+# New rows only: website SSF Name -> how the master writes it (others are written as given).
+SSF_NAME_DISPLAY = {
+    "LENKA,SARAT CHANDRA": "S. C. Lenka",
+    "BARAL,DAMBURUDHAR": "Dambrudhar Baral",
+    "SAHOO,SWADHIN KUMAR": "Swadhin Sahoo",
+    "TRIPHATY,SIBARAMAN": "S. R. Tripathy",
+}
+# New rows only: website Customer Group -> master Customer Category (others are left blank).
+GROUP_TO_NEW_ROW_CATEGORY = {
+    "BAZAAR": "Bazaar",
+    "SERVOXPERT": "Bazaar",
+    "DEALER": "RO",
+    "OEM": "OE",
+}
 NAME_COL = 1
+SSF_COL = 2
 CATEGORY_COL = 3
 TOTAL_ROW_LABELS = {"TOTAL", "GRAND TOTAL"}
 HEADER_SEARCH_ROWS = 10
@@ -43,6 +58,17 @@ HEADER_SEARCH_ROWS = 10
 
 def _norm(text) -> str:
     return " ".join(str(text).upper().split())
+
+
+def _ssf_display(ssf: str) -> str | None:
+    if not ssf:
+        return None
+    key = re.sub(r"\s*,\s*", ",", _norm(ssf))
+    return SSF_NAME_DISPLAY.get(key, ssf)
+
+
+def _category_for(group: str) -> str | None:
+    return GROUP_TO_NEW_ROW_CATEGORY.get(_norm(group)) if group else None
 
 
 def output_path(data_through: date) -> Path:
@@ -117,7 +143,18 @@ def _extend_range_end(formula: str, old_end: int, new_end: int) -> str:
     return re.sub(rf"(\$?[A-Z]{{1,3}}\$?){old_end}(?!\d)", rf"\g<1>{new_end}", formula)
 
 
-def write_master(pivot: pd.DataFrame, data_through: date, template: Path) -> Path:
+def _has_header(ws, col: int, text: str, header_row: int) -> bool:
+    return any(_norm(ws.cell(r, col).value or "") == _norm(text) for r in range(1, header_row + 1))
+
+
+def write_master(
+    pivot: pd.DataFrame,
+    data_through: date,
+    template: Path,
+    customer_info: dict[str, tuple[str, str]] | None = None,
+) -> Path:
+    """customer_info: Customer Id -> (SSF Name, Customer Group) from the website, used to fill new rows."""
+    customer_info = customer_info or {}
     if not template.exists():
         raise FileNotFoundError(f"master template not found: {template}")
 
@@ -175,7 +212,8 @@ def write_master(pivot: pd.DataFrame, data_through: date, template: Path) -> Pat
 
     ids_per_name = Counter(_norm(name) for name, _ in data.index)
     split, routed = [], []
-    new_rows: dict[str, list] = {}  # label -> [(group, qty)], written after making room above TOTAL
+    # label -> (customer id, [(group, qty)]), written after making room above TOTAL
+    new_rows: dict[str, tuple[str, list]] = {}
     for (name, customer_id), values in data.iterrows():
         shared_name = ids_per_name[_norm(name)] > 1
         id_label = f"{name} ({customer_id})"
@@ -183,7 +221,8 @@ def write_master(pivot: pd.DataFrame, data_through: date, template: Path) -> Pat
         if shared_name:
             split.append(id_label)
         if not targets:
-            new_rows.setdefault(id_label if shared_name else name, []).extend(groups_with_qty(values))
+            entry = new_rows.setdefault(id_label if shared_name else name, (customer_id, []))
+            entry[1].extend(groups_with_qty(values))
             continue
         if len(targets) > 1:
             routed.append(str(name))
@@ -202,15 +241,25 @@ def write_master(pivot: pd.DataFrame, data_through: date, template: Path) -> Pat
                     cell = ws.cell(r, c)
                     if _is_formula(cell.value):
                         cell.value = _extend_range_end(cell.value, last_row, first_new + count - 1)
-        for i, (label, groups) in enumerate(new_rows.items()):
+        write_ssf = _has_header(ws, SSF_COL, "SSF Name", header_row)
+        write_category = _has_header(ws, CATEGORY_COL, "Customer Category", header_row)
+        if not (write_ssf and write_category):
+            log.warning("master has no 'SSF Name' (col B) / 'Customer Category' (col C) header; "
+                        "those columns are left blank in new rows")
+        for i, (label, (customer_id, groups)) in enumerate(new_rows.items()):
             r = first_new + i
             if name_rows:
                 _new_row(ws, name_rows[-1], formula_row, r, max_col, skip_cols={NAME_COL, *lifting_cols})
                 ws.row_dimensions[r].height = ws.row_dimensions[name_rows[-1]].height
             ws.cell(r, NAME_COL).value = label
+            ssf, group = customer_info.get(customer_id, ("", ""))
+            if write_ssf:
+                ws.cell(r, SSF_COL).value = _ssf_display(ssf)
+            if write_category:
+                ws.cell(r, CATEGORY_COL).value = _category_for(group)
             reset_lifting(r)
-            for group, qty in groups:
-                add_qty(r, group, qty)
+            for group_name, qty in groups:
+                add_qty(r, group_name, qty)
 
         if ws.auto_filter.ref:
             min_col, min_row, max_col_f, max_row_f = range_boundaries(ws.auto_filter.ref)

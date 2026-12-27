@@ -10,6 +10,7 @@ CUSTOMER_ID = "Customer Id"
 CUSTOMER_NAME = "Customer Name"
 CUSTOMER_GROUP = "Customer Group"
 QUANTITY = "Product Quantity(L/Kg)"
+SSF_NAME = "SSF Name"
 REQUIRED_COLUMNS = (CUSTOMER_ID, CUSTOMER_NAME, CUSTOMER_GROUP, QUANTITY)
 BLANK = "(blank)"
 HEADER_SEARCH_ROWS = 20
@@ -49,8 +50,15 @@ def read_report(path: Path) -> pd.DataFrame:
         raise ValueError(f"{path.name}: missing columns {missing}")
     first_col = df.columns[0]
     is_grand_total = df[first_col].astype(str).str.strip().str.lower() == "grand total"
-    df = df.loc[~is_grand_total, [by_key[_key(c)] for c in REQUIRED_COLUMNS]]
-    df.columns = list(REQUIRED_COLUMNS)
+    keep = {c: by_key[_key(c)] for c in REQUIRED_COLUMNS}
+    # SSF Name is only used to fill new master rows, so a report without it still works.
+    if _key(SSF_NAME) in by_key:
+        keep[SSF_NAME] = by_key[_key(SSF_NAME)]
+    df = df.loc[~is_grand_total, list(keep.values())]
+    df.columns = list(keep)
+    if SSF_NAME not in df.columns:
+        df[SSF_NAME] = ""
+    df[SSF_NAME] = df[SSF_NAME].where(df[SSF_NAME].notna(), "").astype(str).str.strip()
 
     for col in (CUSTOMER_NAME, CUSTOMER_GROUP):
         df[col] = df[col].where(df[col].notna(), BLANK).astype(str).str.strip().replace("", BLANK)
@@ -70,12 +78,21 @@ def _empty_pivot() -> pd.DataFrame:
     return pd.DataFrame(index=pd.MultiIndex.from_tuples([], names=[CUSTOMER_NAME, CUSTOMER_ID]))
 
 
-def build_pivot(paths: list[Path]) -> pd.DataFrame:
+def _first_filled(values: pd.Series) -> str:
+    return next((v for v in values if v and v != BLANK), "")
+
+
+def build_pivot(paths: list[Path]) -> tuple[pd.DataFrame, dict[str, tuple[str, str]]]:
+    """Returns the pivot and, per Customer Id, (SSF Name, Customer Group) as given by the website."""
     frames = [read_report(p) for p in paths]
     combined = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=list(REQUIRED_COLUMNS))
     if combined.empty:
         log.info("no report data for this period, pivot is empty")
-        return _empty_pivot()
+        return _empty_pivot(), {}
+    customer_info = {
+        cid: (_first_filled(rows[SSF_NAME]), _first_filled(rows[CUSTOMER_GROUP]))
+        for cid, rows in combined.groupby(CUSTOMER_ID)
+    }
     # Customers are identified by Id (different outlets can share a name); one name per Id.
     combined[CUSTOMER_NAME] = combined.groupby(CUSTOMER_ID)[CUSTOMER_NAME].transform("first")
     # Same layout as an Excel pivot: blanks shown as "(blank)", grand totals on both axes.
@@ -92,4 +109,4 @@ def build_pivot(paths: list[Path]) -> pd.DataFrame:
         "pivot built: %d customers x %d customer groups, grand total %s",
         len(pivot) - 1, len(pivot.columns) - 1, pivot.iloc[-1, -1],
     )
-    return pivot
+    return pivot, customer_info
