@@ -65,8 +65,17 @@ def read_report(path: Path) -> pd.DataFrame:
     return df
 
 
+def _empty_pivot() -> pd.DataFrame:
+    # Keeps the (name, id) index so master.write_master can treat it like any other pivot.
+    return pd.DataFrame(index=pd.MultiIndex.from_tuples([], names=[CUSTOMER_NAME, CUSTOMER_ID]))
+
+
 def build_pivot(paths: list[Path]) -> pd.DataFrame:
-    combined = pd.concat([read_report(p) for p in paths], ignore_index=True)
+    frames = [read_report(p) for p in paths]
+    combined = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=list(REQUIRED_COLUMNS))
+    if combined.empty:
+        log.info("no report data for this period, pivot is empty")
+        return _empty_pivot()
     # Customers are identified by Id (different outlets can share a name); one name per Id.
     combined[CUSTOMER_NAME] = combined.groupby(CUSTOMER_ID)[CUSTOMER_NAME].transform("first")
     # Same layout as an Excel pivot: blanks shown as "(blank)", grand totals on both axes.

@@ -36,7 +36,8 @@ def setup_logging(run_date: date) -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", handlers=handlers)
 
 
-def run(today: date, headed: bool = False) -> Path:
+def run(today: date, headed: bool = False) -> tuple[Path, list[str]]:
+    """Returns the master file written and the names of reports that had no results."""
     config = load_config()
     headless = config.headless and not headed
     log.info("config loaded (site=%s, user=%s, headless=%s)", config.site_url, config.username, headless)
@@ -46,7 +47,9 @@ def run(today: date, headed: bool = False) -> Path:
     log.info("report range: %s to %s", to_site_format(from_date), to_site_format(to_date))
 
     download_dir = DOWNLOADS_DIR / today.isoformat()
-    files = download_reports(config, headless, to_site_format(from_date), to_site_format(to_date), download_dir)
+    files, empty_reports = download_reports(
+        config, headless, to_site_format(from_date), to_site_format(to_date), download_dir
+    )
     for name, path in files.items():
         log.info("%s -> %s", name, path)
 
@@ -56,8 +59,10 @@ def run(today: date, headed: bool = False) -> Path:
     log.info("pivot saved for checking: %s", pivot_path)
 
     out = write_master(pivot, to_date, template_for(from_date))
+    if empty_reports:
+        log.info("reports with no results: %s", ", ".join(empty_reports))
     log.info("done")
-    return out
+    return out, empty_reports
 
 
 def main() -> int:

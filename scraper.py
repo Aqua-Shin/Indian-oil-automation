@@ -108,7 +108,34 @@ def _time_run_text(page: Page) -> str | None:
         return None
 
 
-def apply_filters(page: Page) -> None:
+# Finds a visible "No Results" label and checks that its panel lists our dates
+# ("Date is between <from> and <to>"), so a stale panel from another filter doesn't count.
+_NO_RESULTS_JS = """
+([fromStr, toStr]) => {
+  const visible = el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+  const labels = [...document.querySelectorAll('body *')].filter(el =>
+    el.childElementCount === 0 && el.textContent.trim() === 'No Results' && visible(el));
+  for (const label of labels) {
+    let el = label;
+    for (let depth = 0; depth < 8 && el && el !== document.body; depth++, el = el.parentElement) {
+      const text = el.innerText || '';
+      if (text.includes(fromStr) && text.includes(toStr)) return true;
+    }
+  }
+  return false;
+}
+"""
+
+
+def _no_results_for(page: Page, from_str: str, to_str: str) -> bool:
+    try:
+        return bool(page.evaluate(_NO_RESULTS_JS, [from_str, to_str]))
+    except Exception:
+        return False
+
+
+def apply_filters(page: Page, from_str: str, to_str: str) -> bool:
+    """Click Apply and wait for the result; returns False when the site shows "No Results" for our dates."""
     before = _time_run_text(page)
     page.locator("#gobtn:visible").first.click()
     # The report header's "Time run: ..." timestamp changes once the filtered results are in.
@@ -118,7 +145,10 @@ def apply_filters(page: Page) -> None:
         now = _time_run_text(page)
         if now and now != before:
             log.info("filters applied (%s)", now.strip())
-            return
+            return True
+        if _no_results_for(page, from_str, to_str):
+            log.info("no results for %s to %s", from_str, to_str)
+            return False
         if second % 30 == 0:
             log.info("still waiting for the site to load the report (%d s)...", second)
     raise RuntimeError(
@@ -148,16 +178,24 @@ def export_excel(page: Page, dest: Path) -> Path:
     return path
 
 
-def download_reports(config: Config, headless: bool, from_str: str, to_str: str, dest_dir: Path) -> dict[str, Path]:
+def download_reports(
+    config: Config, headless: bool, from_str: str, to_str: str, dest_dir: Path
+) -> tuple[dict[str, Path], list[str]]:
+    """Export both reports; returns the downloaded files and the names of reports that had no results."""
     dest_dir.mkdir(parents=True, exist_ok=True)
-    files = {}
+    files: dict[str, Path] = {}
+    empty_reports: list[str] = []
     with browser_page(headless) as page:
         login(page, config)
         for name in (SECONDARY_SALES_DETAIL, PENDING_SECONDARY_SALES):
             slug = name.lower().replace(" ", "_")
             open_report(page, name)
             set_date_range(page, from_str, to_str)
-            apply_filters(page)
+            if not apply_filters(page, from_str, to_str):
+                screenshot(page, f"{slug}_no_results")
+                log.info("%s: no data for this period, skipping export", name)
+                empty_reports.append(name)
+                continue
             screenshot(page, f"{slug}_filtered")
             files[name] = export_excel(page, dest_dir / slug)
-    return files
+    return files, empty_reports

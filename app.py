@@ -98,10 +98,20 @@ class App:
             if kind == "status":
                 self.status.config(text=f"Status: {value}")
             elif kind == "done":
-                self.result = value
+                path, empty_reports = value
+                self.result = path
                 self.set_busy(False)
-                self.status.config(text=f"Status: Done - {value.name}")
+                self.status.config(text=f"Status: Done - {path.name}")
                 self.open_button.pack(pady=(10, 0))
+                if empty_reports:
+                    lines = "\n".join(f"  - {name}" for name in empty_reports)
+                    note = ("\n\nBoth reports were empty, so every LIFTING value is 0."
+                            if len(empty_reports) == 2 else
+                            "\n\nThe master was filled from the other report only.")
+                    messagebox.showinfo(
+                        "Report had no data",
+                        f"The website showed 'No Results' for this period in:\n{lines}{note}",
+                    )
             elif kind == "error":
                 self.set_busy(False)
                 self.status.config(text="Status: Failed")
